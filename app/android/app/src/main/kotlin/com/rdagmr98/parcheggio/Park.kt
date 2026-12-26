@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -39,10 +40,13 @@ object Park {
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     // Fix attuale entro timeoutMs, altrimenti l'ultima posizione nota più recente. done() è chiamata una volta sola.
+    // getCurrentLocation può restituire una posizione in cache fino a 30 s prima: con since (elapsedRealtimeNanos)
+    // si riprova finché il fix non è successivo.
     @SuppressLint("MissingPermission")
-    fun locate(c: Context, timeoutMs: Long, done: (Location?) -> Unit) {
+    fun locate(c: Context, timeoutMs: Long, since: Long = 0, done: (Location?) -> Unit) {
         val lm = c.getSystemService(LocationManager::class.java)
         val cancel = CancellationSignal()
+        val main = Handler(Looper.getMainLooper())
         var sent = false
         fun finish(l: Location?) {
             if (sent) return
@@ -52,8 +56,16 @@ object Park {
                 .mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.time })
         }
         val provider = if (lm.hasProvider(LocationManager.FUSED_PROVIDER)) LocationManager.FUSED_PROVIDER else LocationManager.GPS_PROVIDER
-        runCatching { lm.getCurrentLocation(provider, cancel, c.mainExecutor) { finish(it) } }.onFailure { finish(null) }
-        Handler(Looper.getMainLooper()).postDelayed({ finish(null) }, timeoutMs)
+        fun ask() {
+            if (sent) return
+            runCatching {
+                lm.getCurrentLocation(provider, cancel, c.mainExecutor) {
+                    if (it != null && it.elapsedRealtimeNanos < since) main.postDelayed(::ask, 1_000) else finish(it)
+                }
+            }.onFailure { finish(null) }
+        }
+        ask()
+        main.postDelayed({ finish(null) }, timeoutMs)
     }
 
     fun notify(c: Context, l: Location) {
@@ -81,9 +93,11 @@ class ParkReceiver : BroadcastReceiver() {
         val d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java) ?: return
         if (runCatching { d.name }.getOrNull() != Park.CAR) return
         val r = goAsync() // broadcast di background: ~60 s di margine
-        Park.locate(c, 20_000) { l ->
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        Park.locate(c, 40_000, t0) { l ->
             // ponytail: sgancio Bluetooth in marcia scartato solo dalla velocità; se capita da fermi, rilevare il riaggancio entro 1-2 min
-            if (l != null && !(l.hasSpeed() && l.speed > 4f)) {
+            // La velocità vale solo se misurata dopo lo sgancio: prima l'auto era ancora in marcia.
+            if (l != null && !(l.elapsedRealtimeNanos >= t0 && l.hasSpeed() && l.speed > 4f)) {
                 Park.save(c, l)
                 Park.notify(c, l)
             }
